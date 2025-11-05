@@ -1,0 +1,448 @@
+import React, { useEffect, useMemo, useState } from 'react'
+
+// BulkTradePolls.jsx (v3)
+// Adds a dedicated poll type: BULKTRADE_DEX — "Bulk Trade vs other DEX"
+// Existing types: VERSUS (who is better?) and DEX (best DEX for staking)
+// - Bulk Trade is auto-included as the first option for BULKTRADE_DEX
+// - Presets, CSV/JSON import/export, deep links, end date, search & filters
+// - Local one-vote-per-browser (vote change allowed)
+
+export default function BulkTradePolls() {
+  // ---------- Persistence ----------
+  const [polls, setPolls] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('bulkTradePolls') || '[]') } catch { return [] }
+  })
+  const [userId] = useState(() => {
+    const k = 'bulkTradePolls_userId';
+    const existing = localStorage.getItem(k);
+    if (existing) return existing
+    const id = 'u_' + Math.random().toString(36).slice(2, 9)
+    localStorage.setItem(k, id)
+    return id
+  })
+  useEffect(() => { localStorage.setItem('bulkTradePolls', JSON.stringify(polls)) }, [polls])
+
+  // ---------- Create form state ----------
+  const [type, setType] = useState('VERSUS') // VERSUS | DEX | BULKTRADE_DEX
+  const [title, setTitle] = useState('Who is better?')
+  const [description, setDescription] = useState('Vote to decide who is better')
+  const [optionsText, setOptionsText] = useState('Alice
+Bob') // for BULKTRADE_DEX: competitors only
+  const [endDate, setEndDate] = useState('') // ISO date (yyyy-mm-dd)
+  const [selectedPollId, setSelectedPollId] = useState(null)
+  const [search, setSearch] = useState('')
+  const [filterType, setFilterType] = useState('ALL')
+
+  // Deep-link open (#poll=<id>)
+  useEffect(() => {
+    const hash = new URLSearchParams(window.location.hash.replace('#',''))
+    const pid = hash.get('poll')
+    if (pid) setSelectedPollId(pid)
+  }, [])
+  useEffect(() => {
+    if (!selectedPollId) return
+    const url = new URL(window.location.href)
+    url.hash = 'poll=' + selectedPollId
+    window.history.replaceState(null, '', url.toString())
+  }, [selectedPollId])
+
+  function createPoll(e) {
+    e.preventDefault()
+    let opts = optionsText.split('
+').map(s => s.trim()).filter(Boolean)
+    if (type === 'BULKTRADE_DEX') {
+      // force include "Bulk Trade" as first option
+      const unique = Array.from(new Set(opts.filter(o => o.toLowerCase() !== 'bulk trade')))
+      opts = ['Bulk Trade', ...unique]
+    }
+    if (!title.trim()) return alert('Please enter a title')
+    if (opts.length < 2) return alert('Please add at least two options')
+    const newPoll = {
+      id: 'p_' + Date.now(),
+      type,
+      title: title.trim(),
+      description: description.trim(),
+      options: opts.map((label, i) => ({ id: 'o_' + i + '_' + Date.now(), label, votes: 0 })),
+      createdAt: new Date().toISOString(),
+      endAt: endDate ? new Date(endDate + 'T23:59:59').toISOString() : null,
+      votesByUser: {},
+      meta: { version: 3 }
+    }
+    setPolls(prev => [newPoll, ...prev])
+    setSelectedPollId(newPoll.id)
+    // reset sensible defaults based on type
+    if (type === 'VERSUS') {
+      setTitle('Who is better?'); setDescription('Vote to decide who is better'); setOptionsText('Alice
+Bob')
+    } else if (type === 'DEX') {
+      setTitle('Best DEX for staking?'); setDescription('Choose the DEX you prefer for staking'); setOptionsText(defaultDexOptions().join('
+'))
+    } else if (type === 'BULKTRADE_DEX') {
+      setTitle('Bulk Trade vs Others — Best DEX for staking?'); setDescription('Vote which DEX is better for staking. Bulk Trade is included by default.'); setOptionsText('Uniswap
+PancakeSwap
+Curve')
+    }
+    setEndDate('')
+  }
+
+  function deletePoll(id) {
+    if (!confirm('Delete this poll?')) return
+    setPolls(prev => prev.filter(p => p.id !== id))
+    if (selectedPollId === id) setSelectedPollId(null)
+  }
+
+  function duplicatePoll(id) {
+    const p = polls.find(x => x.id === id)
+    if (!p) return
+    const copy = {
+      ...p,
+      id: 'p_' + Date.now(),
+      title: p.title + ' (copy)',
+      createdAt: new Date().toISOString(),
+      options: p.options.map((o, i) => ({ id: 'o_' + i + '_' + Date.now(), label: o.label, votes: 0 })),
+      votesByUser: {}
+    }
+    setPolls(prev => [copy, ...prev])
+  }
+
+  function exportCSV() {
+    const rows = []
+    polls.forEach(p => {
+      rows.push([`Poll: ${p.title}`])
+      rows.push(['Type', p.type])
+      rows.push(['Description', p.description])
+      rows.push(['EndAt', p.endAt || ''])
+      rows.push(['Option', 'Votes'])
+      p.options.forEach(o => rows.push([o.label, o.votes]))
+      rows.push([])
+    })
+    const content = rows.map(r => r.map(c => '"' + String(c ?? '') + '"').join(',')).join('
+')
+    downloadBlob(content, 'text/csv;charset=utf-8;', 'polls.csv')
+  }
+
+  function downloadJSON() { downloadBlob(JSON.stringify(polls, null, 2), 'application/json', 'polls.json') }
+  function downloadBlob(content, mime, filename) {
+    const blob = new Blob([content], { type: mime })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = filename; a.click(); URL.revokeObjectURL(url)
+  }
+
+  function importJSON(text) {
+    try { const data = JSON.parse(text); if (!Array.isArray(data)) throw 0; setPolls(prev => [...data, ...prev]); alert('Imported JSON') } catch { alert('Invalid JSON') }
+  }
+
+  function bulkCreateFromCSV(text) {
+    // Format per line: type,title,description,option1|option2|...,end(yyyy-mm-dd)
+    const lines = text.split('
+').map(l => l.trim()).filter(Boolean)
+    const createMany = []
+    lines.forEach(line => {
+      const parts = splitCSV(line)
+      const T = (parts[0]||'').toUpperCase()
+      const t = parts[1]||'Untitled'
+      const d = parts[2]||''
+      let opts = (parts[3]||'').split('|').map(s=>s.trim()).filter(Boolean)
+      const end = parts[4]||''
+      const typeResolved = (T==='DEX' || T==='BULKTRADE_DEX') ? T : 'VERSUS'
+      if (typeResolved === 'BULKTRADE_DEX') {
+        const unique = Array.from(new Set(opts.filter(o => o.toLowerCase() !== 'bulk trade')))
+        opts = ['Bulk Trade', ...unique]
+      }
+      if (opts.length >= 2) {
+        createMany.push({
+          id: 'p_' + Date.now() + '_' + Math.random().toString(36).slice(2,5),
+          type: typeResolved,
+          title: t, description: d,
+          options: opts.map((label,i)=>({ id:'o_'+i+'_'+Date.now(), label, votes:0 })),
+          createdAt: new Date().toISOString(),
+          endAt: end ? new Date(end + 'T23:59:59').toISOString() : null,
+          votesByUser: {}, meta: { version: 3 }
+        })
+      }
+    })
+    if (createMany.length) setPolls(prev => [...createMany, ...prev])
+    alert(`Created ${createMany.length} polls`)
+  }
+
+  const filtered = useMemo(() => {
+    const q = search.toLowerCase()
+    return polls.filter(p => {
+      const typeOk = filterType === 'ALL' || p.type === filterType
+      const textOk = !q || p.title.toLowerCase().includes(q) || p.description.toLowerCase().includes(q)
+      return typeOk && textOk
+    })
+  }, [polls, search, filterType])
+
+  return (
+    <div className="p-6 bg-gray-50 min-h-screen">
+      <div className="max-w-6xl mx-auto space-y-6">
+        <Header />
+
+        {/* Create Panel */}
+        <form onSubmit={createPoll} className="bg-white p-4 rounded-2xl shadow-sm border">
+          <div className="flex flex-wrap gap-3 items-end">
+            <div className="grow min-w-[220px]">
+              <label className="block text-xs text-gray-600 mb-1">Poll Type</label>
+              <select value={type} onChange={e=>{
+                const v = e.target.value; setType(v);
+                if(v==='DEX'){
+                  setTitle('Best DEX for staking?');
+                  setDescription('Choose the DEX you prefer for staking');
+                  setOptionsText(defaultDexOptions().join('
+'))
+                } else if(v==='BULKTRADE_DEX'){
+                  setTitle('Bulk Trade vs Others — Best DEX for staking?');
+                  setDescription('Vote which DEX is better for staking. Bulk Trade is included by default.');
+                  setOptionsText('Uniswap
+PancakeSwap
+Curve')
+                } else {
+                  setTitle('Who is better?'); setDescription('Vote to decide who is better'); setOptionsText('Alice
+Bob')
+                }
+              }} className="w-full p-2 border rounded-lg">
+                <option value="VERSUS">VERSUS — Who is better?</option>
+                <option value="DEX">DEX — Best DEX for staking</option>
+                <option value="BULKTRADE_DEX">Bulk Trade vs Other DEX</option>
+              </select>
+            </div>
+            <div className="grow min-w-[260px]">
+              <label className="block text-xs text-gray-600 mb-1">Title</label>
+              <input value={title} onChange={e=>setTitle(e.target.value)} className="w-full p-2 border rounded-lg" placeholder="Who is better: Alice vs Bob?" />
+            </div>
+            <div className="grow min-w-[260px]">
+              <label className="block text-xs text-gray-600 mb-1">Description</label>
+              <input value={description} onChange={e=>setDescription(e.target.value)} className="w-full p-2 border rounded-lg" placeholder="Explain the context (optional)" />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">End Date (optional)</label>
+              <input type="date" value={endDate} onChange={e=>setEndDate(e.target.value)} className="p-2 border rounded-lg" />
+            </div>
+          </div>
+
+          <div className="mt-3">
+            <label className="block text-xs text-gray-600 mb-1">{type==='BULKTRADE_DEX' ? 'Competitor DEX names (Bulk Trade auto-included)' : 'Options (one per line)'}</label>
+            <textarea value={optionsText} onChange={e=>setOptionsText(e.target.value)} className="w-full p-3 border rounded-lg" rows={4} />
+            {type==='DEX' && (
+              <div className="flex flex-wrap gap-2 mt-2 text-sm">
+                <PresetButton onClick={() => setOptionsText(defaultDexOptions().join('
+'))} label="Popular DEX list" />
+                <PresetButton onClick={() => setOptionsText(stakingPlatforms().join('
+'))} label="Liquid staking list" />
+              </div>
+            )}
+            {type==='BULKTRADE_DEX' && (
+              <div className="flex flex-wrap gap-2 mt-2 text-sm">
+                <PresetButton onClick={() => setOptionsText('Uniswap
+PancakeSwap
+Curve
+SushiSwap')} label="Fill competitors" />
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex gap-2">
+            <button className="px-4 py-2 bg-indigo-600 text-white rounded-lg">Create Poll</button>
+            <button type="button" onClick={()=>{ setTitle(''); setDescription(''); setOptionsText(''); setEndDate('') }} className="px-4 py-2 border rounded-lg">Reset</button>
+          </div>
+        </form>
+
+        {/* Toolbar */}
+        <div className="bg-white p-4 rounded-2xl shadow-sm border flex flex-wrap gap-3 items-center">
+          <div className="grow min-w-[220px]">
+            <input value={search} onChange={e=>setSearch(e.target.value)} className="w-full p-2 border rounded-lg" placeholder="Search polls..." />
+          </div>
+          <select value={filterType} onChange={e=>setFilterType(e.target.value)} className="p-2 border rounded-lg">
+            <option value="ALL">All types</option>
+            <option value="VERSUS">VERSUS</option>
+            <option value="DEX">DEX</option>
+            <option value="BULKTRADE_DEX">BULK TRADE vs DEX</option>
+          </select>
+          <button onClick={exportCSV} className="px-3 py-2 border rounded-lg">Export CSV</button>
+          <button onClick={downloadJSON} className="px-3 py-2 border rounded-lg">Download JSON</button>
+          <BulkImport onImportCSV={bulkCreateFromCSV} onImportJSON={importJSON} />
+        </div>
+
+        {/* Lists & Detail */}
+        <div className="grid md:grid-cols-2 gap-6">
+          <div className="bg-white p-4 rounded-2xl shadow-sm border">
+            <h2 className="font-semibold mb-2">Polls</h2>
+            {filtered.length===0 && <p className="text-sm text-gray-500">No polls found.</p>}
+            <ul className="space-y-3">
+              {filtered.map(p => (
+                <li key={p.id} className="border rounded-lg p-3">
+                  <div className="flex justify-between items-start gap-2">
+                    <div>
+                      <div className="text-xs uppercase tracking-wide text-gray-500">{p.type==='BULKTRADE_DEX' ? 'BULK TRADE vs DEX' : p.type}</div>
+                      <div className="font-semibold">{p.title}</div>
+                      {p.description && <div className="text-xs text-gray-600">{p.description}</div>}
+                      <div className="text-xs text-gray-400">Created: {new Date(p.createdAt).toLocaleString()}</div>
+                      {p.endAt && <div className="text-xs text-gray-400">Ends: {new Date(p.endAt).toLocaleString()}</div>}
+                    </div>
+                    <div className="flex gap-2">
+                      <button className="text-sm px-2 py-1 border rounded-lg" onClick={()=>setSelectedPollId(p.id)}>Open</button>
+                      <button className="text-sm px-2 py-1 border rounded-lg" onClick={()=>duplicatePoll(p.id)}>Duplicate</button>
+                      <button className="text-sm px-2 py-1 border rounded-lg text-red-600" onClick={()=>deletePoll(p.id)}>Delete</button>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="bg-white p-4 rounded-2xl shadow-sm border">
+            <h2 className="font-semibold mb-2">Selected Poll</h2>
+            {!selectedPollId && <p className="text-sm text-gray-500">Open a poll to view & vote.</p>}
+            {selectedPollId && <PollDetail polls={polls} setPolls={setPolls} userId={userId} pollId={selectedPollId} onClose={()=>setSelectedPollId(null)} />}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PollDetail({ polls, setPolls, userId, pollId, onClose }) {
+  const p = polls.find(x => x.id === pollId)
+  if (!p) return <p className="text-sm text-red-500">Poll not found</p>
+  const total = p.options.reduce((s,o)=>s+(o.votes||0),0)
+  const userVote = p.votesByUser?.[userId]
+  const closed = p.endAt && new Date() > new Date(p.endAt)
+
+  const pct = (o) => total===0 ? 0 : Math.round((o.votes/total)*100)
+
+  return (
+    <div>
+      <div className="flex justify-between items-start gap-2">
+        <div>
+          <div className="text-xs uppercase tracking-wide text-gray-500">{p.type==='BULKTRADE_DEX' ? 'BULK TRADE vs DEX' : p.type}</div>
+          <div className="text-lg font-semibold">{p.title}</div>
+          {p.description && <div className="text-sm text-gray-600">{p.description}</div>}
+          {p.endAt && <div className="text-xs text-gray-500">Ends: {new Date(p.endAt).toLocaleString()}</div>}
+          {p.type==='BULKTRADE_DEX' && (
+            <div className="inline-flex items-center gap-2 px-2 py-1 border rounded-md text-xs mt-1">
+              <span className="font-semibold">Bulk Trade</span>
+              <span className="opacity-60">· Included as default option</span>
+            </div>
+          )}
+          {closed && <div className="text-xs text-red-600 mt-1">Poll closed</div>}
+        </div>
+        <button onClick={onClose} className="px-2 py-1 border rounded-lg">Close</button>
+      </div>
+
+      {/* VERSUS nice layout when exactly 2 options */}
+      {p.type==='VERSUS' && p.options.length===2 ? (
+        <div className="mt-4 grid grid-cols-2 gap-3">
+          {p.options.map(o => (
+            <div key={o.id} className={`p-3 border rounded-xl ${userVote===o.id? 'ring-2 ring-indigo-500':''}`}>
+              <div className="font-medium text-center">{o.label}</div>
+              <div className="text-xs text-center text-gray-500">{o.votes} votes</div>
+              <button disabled={closed||userVote===o.id} onClick={()=>voteSingle(p.id, o.id)} className="w-full mt-2 px-3 py-2 border rounded-lg">{userVote===o.id? 'Voted' : 'Vote'}</button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="mt-3 space-y-2">
+          {p.options.map(o => (
+            <div key={o.id} className="p-2 border rounded-xl flex items-center justify-between">
+              <div>
+                <div className="font-medium">{o.label}</div>
+                <div className="text-xs text-gray-500">{o.votes} votes</div>
+              </div>
+              <button disabled={closed||userVote===o.id} onClick={()=>voteSingle(p.id, o.id)} className="px-3 py-1 border rounded-lg">{userVote===o.id ? 'Voted' : 'Vote'}</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Results */}
+      <div className="mt-4">
+        <div className="text-sm text-gray-600 mb-2">Results ({total} total votes)</div>
+        <div className="space-y-2">
+          {p.options.map(o => (
+            <div key={o.id}>
+              <div className="flex justify-between text-sm mb-1"><div>{o.label}</div><div>{o.votes} ({pct(o)}%)</div></div>
+              <div className="w-full bg-gray-200 rounded-full h-3 overflow-hidden">
+                <div style={{ width: pct(o)+'%' }} className="h-3 rounded-full bg-indigo-600"></div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+
+  function voteSingle(pid, oid){
+    setPolls(prev => prev.map(x => {
+      if (x.id !== pid) return x
+      if (x.endAt && new Date() > new Date(x.endAt)) return x
+      const options = x.options.map(o => ({...o}))
+      const prevChoice = x.votesByUser?.[userId]
+      if (prevChoice && prevChoice !== oid) {
+        const prevOpt = options.find(o=>o.id===prevChoice); if (prevOpt) prevOpt.votes = Math.max(0,(prevOpt.votes||0)-1)
+      }
+      if (!prevChoice || prevChoice !== oid) {
+        const opt = options.find(o=>o.id===oid); if (opt) opt.votes = (opt.votes||0)+1
+      }
+      return { ...x, options, votesByUser: { ...(x.votesByUser||{}), [userId]: oid } }
+    }))
+  }
+}
+
+function BulkImport({ onImportCSV, onImportJSON }){
+  const [tab, setTab] = useState('CSV')
+  const [text, setText] = useState('')
+  return (
+    <div className="ml-auto">
+      <div className="flex gap-1 mb-1 text-xs">
+        <button onClick={()=>setTab('CSV')} className={`px-2 py-1 border rounded-l ${tab==='CSV'?'bg-gray-100':''}`}>CSV</button>
+        <button onClick={()=>setTab('JSON')} className={`px-2 py-1 border rounded-r ${tab==='JSON'?'bg-gray-100':''}`}>JSON</button>
+      </div>
+      {tab==='CSV' ? (
+        <div className="flex items-start gap-2">
+          <textarea placeholder="type,title,description,option1|option2|...,end(yyyy-mm-dd)
+VERSUS,Alice vs Bob,Pick better,Alice|Bob,2025-12-31
+DEX,Best DEX for staking,Your choice,Uniswap|PancakeSwap|Curve
+BULKTRADE_DEX,Bulk Trade vs Others,Choose best DEX,Uniswap|PancakeSwap|Curve" value={text} onChange={e=>setText(e.target.value)} className="w-80 h-28 p-2 border rounded" />
+          <button onClick={()=>onImportCSV(text)} className="px-3 py-2 border rounded">Import CSV</button>
+        </div>
+      ) : (
+        <div className="flex items-start gap-2">
+          <textarea placeholder="Paste JSON array exported from this tool" value={text} onChange={e=>setText(e.target.value)} className="w-80 h-28 p-2 border rounded" />
+          <button onClick={()=>onImportJSON(text)} className="px-3 py-2 border rounded">Import JSON</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Header(){
+  return (
+    <div className="flex items-center justify-between">
+      <div>
+        <h1 className="text-2xl font-semibold">Community Polls: Versus & DEX Staking</h1>
+        <p className="text-sm text-gray-600">Create quick polls: compare people/projects or pick the best DEX for staking. Includes Bulk Trade vs Other DEX mode.</p>
+      </div>
+      <div className="hidden md:block text-xs text-gray-500">Local only · No backend · Share via URL hash</div>
+    </div>
+  )
+}
+
+function PresetButton({ label, onClick }){ return <button type="button" onClick={onClick} className="px-3 py-1 border rounded-lg text-xs">{label}</button> }
+
+function defaultDexOptions(){ return ['Uniswap','PancakeSwap','Curve','SushiSwap','Raydium','Balancer'] }
+function stakingPlatforms(){ return ['Lido','Rocket Pool','Marinade','Frax Ether','Stride'] }
+
+function splitCSV(line){
+  // naive CSV split supporting quoted commas
+  const out = []; let cur = ''; let inQ = false
+  for (let i=0;i<line.length;i++){
+    const ch = line[i]
+    if (ch==='"') { inQ=!inQ; continue }
+    if (ch===',' && !inQ){ out.push(cur); cur=''; continue }
+    cur+=ch
+  }
+  out.push(cur)
+  return out.map(s=>s.trim())
+}
